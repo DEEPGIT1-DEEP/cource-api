@@ -1,58 +1,145 @@
-from fastapi import FastAPI, Request
-from pydantic import BaseModel
-from typing import Dict
-import uvicorn
+import os
+import json
 import re
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel
+from dotenv import load_dotenv
+import requests
 
-app = FastAPI(title="Student Recommendation API", version="0.1.0")
+load_dotenv()
 
-# --- Request Model ---
+app = FastAPI(title="AI Course Recommendation API", version="2.3")
+
+GROQ_API_KEY = os.getenv("GROQ_API_KEY")
+if not GROQ_API_KEY:
+    raise Exception("Missing GROQ_API_KEY in .env file")
+
+
 class QueryInput(BaseModel):
     query: str
 
-# --- Static Course, Blog, Video Data ---
-COURSES = [
-    {"title": "AI for Beginners: A Comprehensive Guide",
-     "url": "https://www.coursera.org/learn/ai-for-everyone"},
-    {"title": "Microsoft Azure Fundamentals: Cloud Computing",
-     "url": "https://learn.microsoft.com/en-us/certifications/azure-fundamentals/"},
-    {"title": "Object-Oriented Programming with Java",
-     "url": "https://www.udemy.com/course/java-the-complete-java-developer-course/"}
-]
 
-BLOGS = [
-    {"title": "Top 10 AI Trends in 2025",
-     "url": "https://emerj.com/ai-sector-overviews/ai-trends/"},
-    {"title": "Getting Started with Cloud Computing",
-     "url": "https://www.redhat.com/en/topics/cloud-computing/what-is-cloud-computing"},
-    {"title": "Understanding OOP Concepts in Java",
-     "url": "https://www.geeksforgeeks.org/object-oriented-programming-oops-concept-in-java/"}
-]
-
-VIDEOS = [
-    {"title": "AI & ML Full Course 2025 | Complete Artificial Intelligence",
-     "url": "https://www.youtube.com/watch?v=N8svLoC2eNA"},
-    {"title": "Cloud Computing Full Course 2025 | Cloud Computing Explained",
-     "url": "https://www.youtube.com/watch?v=F9i4_1u5Mzk"},
-    {"title": "How to Learn and Get Started with MLOps & AIOps",
-     "url": "https://www.youtube.com/watch?v=-JqW619Zljo"}
-]
+def extract_json_from_text(text: str):
+    """Extracts valid JSON even if Groq includes text/markdown."""
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        match = re.search(r'\{(?:[^{}]|(?R))*\}', text, re.DOTALL)
+        if match:
+            try:
+                return json.loads(match.group(0))
+            except json.JSONDecodeError:
+                pass
+        raise HTTPException(status_code=500, detail="Groq returned invalid JSON after cleanup.")
 
 
-# --- Main Endpoint ---
 @app.post("/recommend")
-async def recommend(input_data: QueryInput) -> Dict:
-    query = input_data.query.lower()
+def recommend_courses(input: QueryInput):
+    user_query = input.query.lower()
 
-    # detect if user wants videos
-    wants_videos = bool(re.search(r"\b(video|videos|vidoes)\b", query))
+    # ✅ Smarter video detection
+    video_keywords = ["video", "videos", "youtube", "through videos", "via video", "video tutorials"]
+    wants_videos = any(keyword in user_query for keyword in video_keywords)
 
     if wants_videos:
-        return {"courses": COURSES, "videos": VIDEOS}
+        prompt = f"""
+        The user wants learning resources for: "{user_query}".
+
+        Respond ONLY in valid JSON (no markdown, no text outside JSON).
+
+        Return EXACTLY:
+        - 3 courses (with details)
+        - 3 YouTube videos
+
+        Each course must have:
+        - title
+        - description
+        - url
+        - image
+        - rating
+        - price
+        - platform (Coursera, Udemy, edX, etc.)
+
+        Each video must have:
+        - title
+        - url
+
+        JSON format:
+        {{
+          "courses": [...],
+          "videos": [...]
+        }}
+        """
     else:
-        return {"courses": COURSES, "blogs": BLOGS}
+        prompt = f"""
+        The user wants learning resources for: "{user_query}".
+
+        Respond ONLY in valid JSON (no markdown, no text outside JSON).
+
+        Return EXACTLY:
+        - 3 courses (with details)
+        - 3 blogs
+
+        Each course must have:
+        - title
+        - description
+        - url
+        - image
+        - rating
+        - price
+        - platform (Coursera, Udemy, edX, etc.)
+
+        Each blog must have:
+        - title
+        - url
+
+        JSON format:
+        {{
+          "courses": [...],
+          "blogs": [...]
+        }}
+        """
+
+    # 🧠 Call Groq API
+    response = requests.post(
+        "https://api.groq.com/openai/v1/chat/completions",
+        headers={
+            "Authorization": f"Bearer {GROQ_API_KEY}",
+            "Content-Type": "application/json"
+        },
+        json={
+            "model": "llama-3.1-8b-instant",
+            "messages": [
+                {"role": "system", "content": "You are a JSON-only API. Respond ONLY in raw JSON. Never include explanations or markdown."},
+                {"role": "user", "content": prompt}
+            ],
+            "temperature": 0.6
+        },
+        timeout=60
+    )
+
+    if response.status_code != 200:
+        raise HTTPException(status_code=response.status_code, detail=response.text)
+
+    try:
+        content = response.json()
+        groq_text = content["choices"][0]["message"]["content"]
+    except (KeyError, IndexError):
+        raise HTTPException(status_code=500, detail="Groq response was not valid JSON")
+
+    result = extract_json_from_text(groq_text)
+
+    # ✅ Enforce final output structure
+    if wants_videos:
+        result.setdefault("videos", [])
+        result.pop("blogs", None)
+    else:
+        result.setdefault("blogs", [])
+        result.pop("videos", None)
+
+    return result
 
 
-# --- Run App ---
-if __name__ == "__main__":
-    uvicorn.run(app, host="127.0.0.1", port=8000)
+@app.get("/")
+def home():
+    return {"message": "Welcome to the AI Course Recommendation API! Use POST /recommend"}
