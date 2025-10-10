@@ -54,15 +54,15 @@ def recommend_courses(input: QueryInput):
         Each course must have:
         - title
         - description
-        - url
-        - image
+        - url (a real, complete URL)
+        - image (a real, complete, publicly accessible URL, NOT example.com)
         - rating
         - price
         - platform (Coursera, Udemy, edX, etc.)
 
         Each video must have:
         - title
-        - url
+        - url (a real, complete URL)
 
         JSON format:
         {{
