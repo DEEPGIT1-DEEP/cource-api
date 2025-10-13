@@ -9,3 +9,4 @@ spacy
 fastmcp
 groq
 python-dotenv
+regex
