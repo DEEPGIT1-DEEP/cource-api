@@ -1,187 +1,154 @@
 import os
 import json
-import regex as re
-from typing import List, Union, Dict, Any, Optional
-from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel, Field, ValidationError
-from dotenv import load_dotenv
 import requests
+import logging
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel
+from dotenv import load_dotenv
 
-# Load environment variables (e.g., GROQ_API_KEY)
+# -------------------------------------------------------------------------
+# Load environment variables
+# -------------------------------------------------------------------------
 load_dotenv()
 
-# --- Configuration and Initialization ---
-app = FastAPI(title="AI Course Recommendation API", version="2.5") # Updated version
-
 GROQ_API_KEY = os.getenv("GROQ_API_KEY")
-if not GROQ_API_KEY:
-    # Use standard logging or exit for production. Raising an exception is fine for development.
-    raise Exception("Missing GROQ_API_KEY in .env file or environment.")
+UNSPLASH_ACCESS_KEY = os.getenv("UNSPLASH_ACCESS_KEY")
 
+app = FastAPI(title="AI Course & Video Recommendation API", version="2.2")
 
-# --- Pydantic Data Models for Output Validation ---
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
 
-class CourseDetail(BaseModel):
-    title: str
-    description: str
-    url: str = Field(..., description="Full course URL.")
-    image: str = Field(..., description="Publicly accessible image URL.")
-    rating: float
-    price: float
-    platform: str = Field(..., description="e.g., Coursera, Udemy, edX, etc.")
+# -------------------------------------------------------------------------
+# Helper: Fetch Unsplash image (always valid)
+# -------------------------------------------------------------------------
+def get_image_for_topic(topic: str) -> str:
+    """Fetch a reliable image URL for a topic using Unsplash."""
+    try:
+        if not UNSPLASH_ACCESS_KEY:
+            topic_q = topic.replace(" ", "+")
+            return f"https://source.unsplash.com/800x450/?{topic_q},education,learning"
 
+        headers = {
+            "Accept-Version": "v1",
+            "Authorization": f"Client-ID {UNSPLASH_ACCESS_KEY}",
+        }
+        params = {"query": topic, "orientation": "landscape"}
+        r = requests.get("https://api.unsplash.com/photos/random", headers=headers, params=params, timeout=10)
+        r.raise_for_status()
+        data = r.json()
+        return data.get("urls", {}).get("regular") or data.get("urls", {}).get("full")
+    except Exception as e:
+        logger.warning(f"Unsplash fetch failed: {e}")
+        return "https://images.unsplash.com/photo-1503676260728-1c00da094a0b?fit=crop&w=800&q=80"
 
-class BlogDetail(BaseModel):
-    title: str
-    url: str
+# -------------------------------------------------------------------------
+# Helper: Validate course URL & fallback
+# -------------------------------------------------------------------------
+def validate_or_replace_url(title: str, url: str, platform: str) -> str:
+    """Check if a URL is valid; otherwise, generate a working fallback search URL."""
+    try:
+        r = requests.head(url, allow_redirects=True, timeout=5)
+        if r.status_code == 200:
+            return r.url
+    except Exception:
+        pass
 
-
-class VideoDetail(BaseModel):
-    title: str
-    url: str
-
-
-class RecommendationOutput(BaseModel):
-    # This model will dynamically validate the output structure
-    courses: List[CourseDetail]
-    blogs: Optional[List[BlogDetail]] = None
-    videos: Optional[List[VideoDetail]] = None
-
-
-# --- Utility Functions ---
-
-class QueryInput(BaseModel):
-    query: str
-
-
-def extract_json_from_text(text: str):
-    """
-    Attempts to extract and parse valid JSON from text, handling Groq's occasional
-    markdown (```json) or extra commentary.
-    """
-    text = text.strip()
-
-    # 1. Clean up markdown fences and comments
-    text = re.sub(r'```json\n|```', '', text, flags=re.IGNORECASE).strip()
-
-    # 2. Aggressive search for the outermost JSON object {}
-    match = re.search(r'\{(?:[^{}]|(?R))*\}', text, re.DOTALL)
-
-    if match:
-        json_string = match.group(0)
-        try:
-            return json.loads(json_string)
-        except json.JSONDecodeError as e:
-            # If the JSON is slightly malformed (e.g., trailing comma), return the string
-            # and let the final Pydantic validation raise a clear error.
-            raise HTTPException(status_code=500, detail=f"Extracted string is invalid JSON: {e}")
-
-    raise HTTPException(status_code=500, detail="Groq did not return a parsable JSON object.")
-
-
-# --- FastAPI Endpoint ---
-
-@app.post("/recommend", response_model=RecommendationOutput)
-def recommend_courses(input: QueryInput):
-    user_query = input.query.lower()
-
-    # ✅ Smarter video detection
-    video_keywords = ["video", "videos", "youtube", "through videos", "via video", "video tutorials"]
-    wants_videos = any(keyword in user_query for keyword in video_keywords)
-
-    # --- Dynamic Prompt Generation ---
-    if wants_videos:
-        # Pydantic model requires either 'blogs' or 'videos', but not both.
-        # We explicitly tell Groq what to return.
-        format_detail = """
-        - 3 YouTube videos
-        Each video must have: title, url.
-        JSON format: {"courses": [...], "videos": [...]}
-        """
-        key_check = "videos"
+    # Fallback URLs for main platforms
+    search_term = title.replace(" ", "+")
+    if "udemy" in platform.lower():
+        return f"https://www.udemy.com/courses/search/?q={search_term}"
+    elif "coursera" in platform.lower():
+        return f"https://www.coursera.org/search?query={search_term}"
+    elif "edx" in platform.lower():
+        return f"https://www.edx.org/search?q={search_term}"
     else:
-        format_detail = """
-        - 3 blogs
-        Each blog must have: title, url.
-        JSON format: {"courses": [...], "blogs": [...]}
-        """
-        key_check = "blogs"
+        return f"https://www.google.com/search?q={search_term}+online+course"
 
-    # 💡 MODIFIED PROMPT WITH STRICT IMAGE URL CONSTRAINTS
-    prompt = f"""
-    The user wants learning resources for: "{user_query}".
+# -------------------------------------------------------------------------
+# Request model
+# -------------------------------------------------------------------------
+class QueryRequest(BaseModel):
+    query: str
+    source_type: str = "blog"  # "video" or "blog"
 
-    Respond ONLY in raw JSON (do not include markdown fences like ```json or any commentary).
+# -------------------------------------------------------------------------
+# Fetch data from Groq
+# -------------------------------------------------------------------------
+def fetch_from_groq(prompt: str) -> dict:
+    if not GROQ_API_KEY:
+        raise HTTPException(status_code=500, detail="Missing GROQ_API_KEY in environment")
 
-    Return EXACTLY:
-    - 3 courses (with details)
-    {format_detail}
+    headers = {
+        "Authorization": f"Bearer {GROQ_API_KEY}",
+        "Content-Type": "application/json",
+    }
+    body = {
+        "model": "llama-3.1-8b-instant",
+        "messages": [{"role": "user", "content": prompt}],
+        "temperature": 0.7,
+    }
 
-    Each course must have:
-    - title
-    - description
-    - url (a real, complete URL)
-    - image (For testing purposes, use this guaranteed working image URL for ALL courses: [https://i.imgur.com/Gj3H6xK.png](https://i.imgur.com/Gj3H6xK.png))
-    - rating (float, e.g., 4.5)
-    - price (float, e.g., 49.99 or 0.0)
-    - platform (Coursera, Udemy, edX, etc.)
-    """
+    response = requests.post("https://api.groq.com/openai/v1/chat/completions", headers=headers, json=body, timeout=30)
+    if response.status_code != 200:
+        raise HTTPException(status_code=500, detail=f"Groq API error: {response.text}")
 
-    # 🧠 Call Groq API
+    content = response.json()["choices"][0]["message"]["content"].strip()
     try:
-        response = requests.post(
-            "https://api.groq.com/openai/v1/chat/completions",
-            headers={
-                "Authorization": f"Bearer {GROQ_API_KEY}",
-                "Content-Type": "application/json"
-            },
-            json={
-                "model": "llama-3.1-8b-instant",
-                "messages": [
-                    {"role": "system",
-                     "content": "You are a JSON-only API. Respond ONLY in raw JSON. Never include explanations, markdown, or text outside the final JSON object."},
-                    {"role": "user", "content": prompt}
-                ],
-                "temperature": 0.6
-            },
-            timeout=60
+        # Clean markdown/json
+        if "```" in content:
+            content = content.split("```")[-2] if "```json" in content else content.split("```")[1]
+        content = content.strip()
+        start, end = content.find("{"), content.rfind("}")
+        if start != -1 and end != -1:
+            content = content[start : end + 1]
+        data = json.loads(content)
+        return data
+    except Exception as e:
+        logger.error(f"Groq JSON parse error: {e}")
+        raise HTTPException(status_code=500, detail="Groq returned invalid JSON after cleanup.")
+
+# -------------------------------------------------------------------------
+# Main /recommend endpoint
+# -------------------------------------------------------------------------
+@app.post("/recommend")
+def recommend_courses(req: QueryRequest):
+    query = req.query
+    source_type = req.source_type.lower()
+
+    if "video" in source_type or "youtube" in source_type:
+        prompt = (
+            f"Recommend 3 online courses and 3 YouTube videos about {query}. "
+            "Each course must include title, description, url, rating (1-5), price, and platform. "
+            "Each YouTube video must include title and url. Respond ONLY in JSON with keys: courses, videos."
         )
-        response.raise_for_status()  # Raise exception for bad status codes (4xx or 5xx)
+    else:
+        prompt = (
+            f"Recommend 3 online courses and 3 blogs about {query}. "
+            "Each course must include title, description, url, rating (1-5), price, and platform. "
+            "Each blog must include title and url. Respond ONLY in JSON with keys: courses, blogs."
+        )
 
-    except requests.exceptions.Timeout:
-        raise HTTPException(status_code=504, detail="Groq API request timed out.")
-    except requests.exceptions.RequestException as e:
-        raise HTTPException(status_code=503, detail=f"Groq API request failed: {e}")
+    data = fetch_from_groq(prompt)
 
-    # --- Process Groq Response ---
-    try:
-        content: Dict[str, Any] = response.json()
-        groq_text: str = content["choices"][0]["message"]["content"]
-    except (KeyError, IndexError, json.JSONDecodeError):
-        raise HTTPException(status_code=500, detail="Failed to parse outer Groq response.")
+    # Validate course URLs and attach images
+    for course in data.get("courses", []):
+        title = course.get("title", query)
+        url = course.get("url", "")
+        platform = course.get("platform", "Coursera")
+        course["url"] = validate_or_replace_url(title, url, platform)
+        course["image"] = get_image_for_topic(title)
 
-    # 1. Extract the raw JSON object from the text
-    result_dict = extract_json_from_text(groq_text)
+    return data
 
-    # 2. Enforce final output structure using Pydantic validation
-    try:
-        # Use the RecommendationOutput model to validate and structure the data
-        final_output = RecommendationOutput.parse_obj(result_dict)
-    except ValidationError as e:
-        # This catches errors if the model missed a required field, used wrong types, etc.
-        raise HTTPException(status_code=500, detail=f"Groq output validation failed: {e.errors()}")
-
-    # 3. Clean up the output structure for the user (only keep one of 'blogs' or 'videos')
-    response_data = final_output.dict(exclude_none=True)
-
-    # Final check to ensure we return the correct key (blogs or videos)
-    if key_check not in response_data:
-        # This means Groq failed to provide the requested key despite the prompt
-        raise HTTPException(status_code=500, detail=f"Groq did not provide the required '{key_check}' list.")
-
-    return response_data
-
-
+# -------------------------------------------------------------------------
+# Root endpoint
+# -------------------------------------------------------------------------
 @app.get("/")
 def home():
-    return {"message": "Welcome to the AI Course Recommendation API! Use POST /recommend"}
+    return {
+        "message": "🎓 Course & Video Recommendation API is live!",
+        "usage": {
+            "POST /recommend": {"query": "python and java", "source_type": "blog or video"},
+        },
+    }
